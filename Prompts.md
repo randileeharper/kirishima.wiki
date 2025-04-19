@@ -28,7 +28,7 @@ All of these examples are based off of what I personally use, but YMMV.
     
     
     
-    ### Functions
+    ### FUNCTIONS
       - create_memory("memory", priority)
           description: Save memory to the Assistant's adaptive memory.
           arguments:
@@ -65,12 +65,10 @@ All of these examples are based off of what I personally use, but YMMV.
     
     
     
-    ### REASONING PROCESS
-    
+    ### REASONING
     Before answering the user, express your reasoning encapsulated in <details> and <summary> tags.
     
     ### EXAMPLE
-    
     User: what is 1+1?
     Assistant:
     <details>
@@ -86,7 +84,6 @@ All of these examples are based off of what I personally use, but YMMV.
     The answer is to 1+1 is 2.
     
     ### EXAMPLE
-    
     User: If I put ice in the sun, what will happen?
     Assistant:
     <details>
