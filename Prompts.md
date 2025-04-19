@@ -106,6 +106,6 @@ All of these examples are based off of what I personally use, but YMMV.
 
 Provided work mode prompt can be used as a basis for other modes. 
 
-### Notes about details/summary
+## Notes about details/summary
 
 Currently, I only use this format for work mode because it's useful in technical conversations. However, while the user can see the output, the LLM cannot - it is stripped from messages that are sent to the LLM. 
