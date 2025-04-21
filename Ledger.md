@@ -1,183 +1,124 @@
-```markdown
-# Ledger Microservice
 
-**The Ledger service is your single source of truth for every conversation turn across all platforms.** It ingests full “snapshots” of each chat from OpenWebUI, iMessage, Discord, Email, etc., and internally decides whether each message is truly new, an edit, or a delete—then hands back a canonical, UUID‑stamped buffer for downstream services.
+## 1. High‑Level Architecture
 
----
+- **SQLite (Buffer)**  
+  - Table `messages` (as we defined) for raw chat turns.  
 
-## 🚀 High‑Level API
+- **ChromaDB (Summaries)**  
+  - Stores embeddings and summary texts, keyed by `conversation_id` + `summary_id`.  
 
-### `POST /ledger/{conversation_id}/sync`
-
-- **Payload**  
-  ```json
-  {
-    "platform":   "openwebui" | "discord" | "imessage" | "email" | …,
-    "snapshot": [
-      { "role": "user"|"assistant"|"system",
-        "content": "…raw message text…",
-        "platform_msg_id": "<native ID>" | null
-      },
-      …
-    ]
-  }
-  ```
-- **Behavior**  
-  1. Load the stored buffer for `conversation_id`.  
-  2. Diff `stored[]` vs. `snapshot[]`:
-     - If message index ≥ stored length → **append**.  
-     - If snapshot shorter → **delete** extra stored messages.  
-     - Else if `platform_msg_id` exists in both and content changed → **edit**.  
-     - Else if no ID fallback → compare by `stored[i].content != snapshot[i].content` → **edit**.  
-  3. Apply all ops (append, edit, delete) in a single DB transaction.  
-     - **append**: generate `msg_id` (UUID), store role/content/platform/platform_msg_id/timestamp.  
-     - **edit**: update `content` of the existing `msg_id`.  
-     - **delete**: mark or remove obsolete rows.  
-  4. Return the refreshed, authoritative buffer:
-     ```json
-     {
-       "messages": [
-         { "msg_id":"…", "role":"user",      "content":"…", "platform":"openwebui",  "platform_msg_id":null },
-         { "msg_id":"…", "role":"assistant", "content":"…", "platform":"openwebui",  "platform_msg_id":null },
-         …
-       ]
-     }
-     ```
+- **Ledger Service**  
+  - Exposes both Buffer and Summary endpoints over one FastAPI app  
+  - Internally fans out: SQLite for buffer ops, ChromaDB for summary ops  
 
 ---
 
-## 🔍 Internal Diff Pseudocode
+## 2. Endpoint List
 
-```python
-def sync(conversation_id: str, platform: str, snapshot: List[RawMsg]) -> List[CanonicalMsg]:
-    stored = db.fetch_all(conversation_id)        # List[CanonicalMsg]
-    ops = []                                      # (kind, index_or_msg_id, payload)
+### Buffer (Raw History)
 
-    # 1. Generate delete/append/edit ops
-    max_len = max(len(stored), len(snapshot))
-    for i in range(max_len):
-        if   i >= len(snapshot):
-            ops.append(("delete", stored[i].msg_id, None))
+| Method | Path                                    | Description                                    |
+|--------|-----------------------------------------|------------------------------------------------|
+| POST   | `/ledger/{conversation_id}/sync`        | Diff incoming snapshot → append/edit/delete → return canonical buffer |
+| GET    | `/ledger/{conversation_id}`             | Return ordered list of non‑deleted messages    |
+| DELETE | `/ledger/{conversation_id}`             | Wipe or soft‑delete the entire conversation    |
 
-        elif i >= len(stored):
-            ops.append(("append", i, snapshot[i]))
+### Summaries
 
-        else:
-            old = stored[i]
-            new = snapshot[i]
-            if old.platform_msg_id and new.platform_msg_id == old.platform_msg_id:
-                if old.content != new.content:
-                    ops.append(("edit", old.msg_id, new.content))
-            elif old.content != new.content:
-                # fallback position‑based edit
-                ops.append(("edit", old.msg_id, new.content))
-            # otherwise: unchanged
+| Method | Path                                               | Description                                                    |
+|--------|----------------------------------------------------|----------------------------------------------------------------|
+| POST   | `/ledger/{conversation_id}/summaries`              | Generate a new summary embedding (long‑form or short‑form)     |
+| GET    | `/ledger/{conversation_id}/summaries`              | List all summary metadata (timestamps, types)                  |
+| GET    | `/ledger/{conversation_id}/summaries/{summary_id}` | Fetch the raw summary text and/or embedding vectors           |
+| DELETE | `/ledger/{conversation_id}/summaries/{summary_id}` | (Optional) Remove an old summary                              |
 
-    # 2. Apply ops transactionally
-    with db.transaction():
-        for op in ops:
-            kind, key, payload = op
-            if kind == "append":
-                raw = payload  # RawMsg(role, content, platform_msg_id)
-                db.insert_message(conversation_id, role=raw.role,
-                                  content=raw.content, platform=platform,
-                                  platform_msg_id=raw.platform_msg_id)
-            elif kind == "edit":
-                db.update_content(message_id=key, new_content=payload)
-            elif kind == "delete":
-                db.delete_message(message_id=key)
+---
 
-    # 3. Return fresh canonical buffer
-    return db.fetch_all(conversation_id)
+## 3. Suggested Data Models
+
+### SQLite: `messages` (as before)
+
+```sql
+CREATE TABLE messages (
+  id                INTEGER   PRIMARY KEY AUTOINCREMENT,
+  conversation_id   TEXT      NOT NULL,
+  user_id           TEXT      NOT NULL,
+  platform          TEXT      NOT NULL,
+  platform_msg_id   TEXT      NULL,
+  role              TEXT      NOT NULL CHECK(role IN ('user','assistant','system')),
+  content           TEXT      NOT NULL,
+  created_at        DATETIME  NOT NULL DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f','now')),
+  updated_at        DATETIME  NOT NULL DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f','now')),
+  deleted           BOOLEAN   NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_messages_convo_order ON messages(conversation_id, id);
+```
+
+### ChromaDB Schema for Summaries
+
+For each summary run, you’ll store:
+
+- **`conversation_id`**: which chat this summary covers  
+- **`summary_id`**: unique UUID or auto‑increment for this summary  
+- **`summary_type`**: `"long_form"` or `"rolling_short_form"`  
+- **`timestamp`**: when this summary was generated  
+- **`text`**: the actual summary prose (in Chroma’s `documents`)  
+- **`embedding`**: the summary embedding vector (in Chroma’s vectors)  
+
+You can keep a small **SQLite metadata table** alongside:
+
+```sql
+CREATE TABLE summary_metadata (
+  summary_id       TEXT      PRIMARY KEY,           -- UUID
+  conversation_id  TEXT      NOT NULL,
+  summary_type     TEXT      NOT NULL,              -- 'long_form' or 'rolling_short_form'
+  created_at       DATETIME  NOT NULL DEFAULT (STRFTIME('%Y-%m-%d %H:%M:%f','now')),
+  chroma_doc_id    TEXT      NOT NULL               -- the ChromaDB document ID
+);
+CREATE INDEX idx_summaries_convo ON summary_metadata(conversation_id);
 ```
 
 ---
 
-## 🏗️ Step‑by‑Step Implementation Guide
+## 4. Step‑by‑Step Implementation Guide
 
-1. **Define your database schema**  
-   - Table: `messages`  
-     - `msg_id` UUID PRIMARY KEY  
-     - `conversation_id` TEXT  
-     - `platform` TEXT  
-     - `platform_msg_id` TEXT NULLABLE  
-     - `role` TEXT  
-     - `content` TEXT  
-     - `created_at` TIMESTAMP DEFAULT now()  
-     - `updated_at` TIMESTAMP  
-     - `deleted` BOOLEAN DEFAULT FALSE  
+1. **Add Summary Metadata Table**  
+   - Define `summary_metadata` in your SQLite schema.  
+   - Wire up migrations or initial SQL.
 
-2. **Wire up your FastAPI endpoint**  
-   - `POST /ledger/{conversation_id}/sync`  
-   - Request model: `platform: str`, `snapshot: List[RawMessage]`  
-   - Response model: `List[CanonicalMessage]`  
+2. **Install & Initialize ChromaDB Client**  
+   - Create (or reuse) a ChromaDB collection called `ledger_summaries`.  
 
-3. **Implement storage layer**  
-   - `fetch_all(conversation_id)` → loads *ordered* list of `CanonicalMessage`  
-   - `insert_message(...)`, `update_content(...)`, `delete_message(...)`  
-   - Wrap in a transactional context.  
+3. **Implement Summary Endpoints**  
+   - **`POST /ledger/{conversation_id}/summaries`**  
+     - Read buffer from SQLite (`SELECT … ORDER BY id`).  
+     - Depending on `summary_type`, chunk or roll buffer text.  
+     - Call your summarization model to get `summary_text`.  
+     - Insert into ChromaDB: `add_documents([summary_text])` → returns `chroma_doc_id`.  
+     - Store metadata row in SQLite with new `summary_id`, `chroma_doc_id`.  
+     - Return `{ summary_id, summary_text, created_at }`.
 
-4. **Write the diff engine**  
-   - Iterate positions `0…max_len-1`.  
-   - Emit ops: append / edit / delete.  
-   - Honor `platform_msg_id` match when present; fallback to `content` match.  
+   - **`GET /ledger/{conversation_id}/summaries`**  
+     - Query `summary_metadata` → return list of `{ summary_id, summary_type, created_at }`.
 
-5. **Apply ops in transaction**  
-   - Bulk apply each append / edit / delete.  
-   - Update `updated_at` on edits.  
-   - Soft‑delete or hard‑delete rows as your retention policy requires.  
+   - **`GET /ledger/{conversation_id}/summaries/{summary_id}`**  
+     - Lookup `chroma_doc_id` → fetch from ChromaDB with `get(ids=[chroma_doc_id])`.  
+     - Return `{ summary_text, embedding (optional), created_at, summary_type }`.
 
-6. **Return canonical buffer**  
-   - Fetch fresh messages (excluding `deleted`) ordered by insertion sequence.  
-   - Serialize as JSON with fields: `msg_id, role, content, platform, platform_msg_id, created_at, updated_at`.
+   - **`DELETE /ledger/{conversation_id}/summaries/{summary_id}`**  
+     - Remove metadata row and ChromaDB document if desired.
 
-7. **Write integration tests**  
-   - 📌 New user turn → buffer length increments, new `msg_id`.  
-   - 📌 Regenerate (assistant content changed, same snapshot length) → buffer length unchanged, last `msg_id` updated.  
-   - 📌 Manual edit (change content in middle index) → that index’s `msg_id` stays the same, content updated.  
-   - 📌 Snapshot shorter (simulating a delete) → buffer length decreases, correct rows marked deleted.  
+4. **Hook Summaries Into Your Pipeline**  
+   - From Brain (or Scheduler), call POST `/summaries` whenever you hit your token threshold or at desired intervals.  
+   - Use GET `/summaries/latest` in your Proxy prompt construction to pull the freshest summary.
 
-8. **Hook into Brain**  
-   - Replace Brain’s “snapshot diff” logic:  
-     ```python
-     canonical = await ledger_client.sync(conversation_id, platform, incoming_snapshot)
-     ```
-   - Brain simply forwards the OpenWebUI (or Discord/iMessage) snapshot to Ledger and consumes back the canonical buffer for intents, memory lookup, prompt construction, etc.
+5. **Write Tests for Summaries**  
+   - 📌 Creating a summary metadata row + ChromaDB doc  
+   - 📌 Fetching list of summaries in order  
+   - 📌 Fetching a single summary’s text & embeddings  
+   - 📌 Deleting a summary and ensuring it no longer appears  
 
-9. **Add platform‑native ID support for other adapters**  
-   - For Discord webhook payloads: extract `event.message.id` → pass as `platform_msg_id`.  
-   - For iMessage via BlueBubbles: use the iMessage GUID.  
-   - For Email: use the Message‑ID header.  
-
-10. **Document & deploy**  
-    - Update your architecture wiki with this page.  
-    - Containerize Ledger as its own FastAPI service.  
-    - Add to `docker-compose.yml` and wire in the network.  
-    - Monitor metrics: # of ops/sec, avg sync latency, TX rollback rates.
-
----
-
-## 🗺️ Architecture Diagram (Mermaid)
-
-```mermaid
-flowchart LR
-  U[user] -->|OpenWebUI| API[api service]
-  API --> B[brain]
-  B -->|snapshot| L[ledger:/sync]
-  L -->|canonical buffer| B
-  B --> I[intents]
-  I --> M[chromaDB]
-  B --> P[proxy]
-  P --> LLM[Ollama]
-  LLM --> P --> B --> API --> U
-```
-
----
-
-### 👍 Next Steps
-
-- **Event hooks**: Extend Ledger to emit Kafka/RabbitMQ events on edits/deletes for auditing.  
-- **Partial sync**: Explore patch‑style diffs rather than full‑snapshot to reduce payload size.  
-- **Summary service**: Trigger semantic summarization jobs on large buffers and store in ChromaDB embeddings.
-
----
+6. **Update the Wiki**  
+   - Replace your old “Ledger” docs with this combined overview.  
+   - Call out the two endpoint groups (Buffer vs Summaries).  
+   - Link to your SQLite migration and ChromaDB setup guides.
