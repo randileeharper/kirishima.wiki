@@ -1,134 +1,185 @@
-# Ledger Microservice - Design & Implementation Documentation
+```markdown
+# Ledger Microservice
 
-## Overview
+**The Ledger service is your single source of truth for every conversation turn across all platforms.** It ingests full “snapshots” of each chat from OpenWebUI, iMessage, Discord, Email, etc., and internally decides whether each message is truly new, an edit, or a delete—then hands back a canonical, UUID‑stamped buffer for downstream services.
 
-Ledger is the authoritative microservice responsible for storing all conversations (except persistent memories) within the LLM microservice architecture. It maintains the full, rolling buffer of conversation messages across multiple platforms (OpenWebUI, iMessage, Discord, Email, etc.) with consistent state and contextual summaries.
+---
 
-Ledger provides the canonical version of all conversation data, enabling seamless cross-platform conversation continuity and supporting features like message edits and regenerations.
+## 🚀 High‑Level API
 
-## Responsibilities
+### `POST /ledger/{conversation_id}/sync`
 
-- Store and manage full conversation histories as ordered message buffers.
-- Assign and maintain stable UUIDs for each message internally.
-- Detect and apply updates to conversation buffers upon receiving new conversation snapshots.
-- Manage conversation truncation or extension based on incoming data.
-- Store and manage conversation summaries separately to support semantic search.
-- Serve as the sole authoritative source of conversation data for downstream services (e.g., Proxy).
-
-## Architectural Principles
-
-- **Brain is pure orchestration**:  
-  Brain delegates storing, diffing, UUID assignment, and updating conversation state logic to Ledger. Brain simply passes full conversation snapshots to Ledger and retrieves the updated canonical conversation in return.
-
-- **Single source of truth**:  
-  Ledger holds the authoritative conversation buffer. All other services read conversation data from Ledger.
-
-- **Stable message identity via UUIDs**:  
-  Ledger generates UUIDs on first message storage or when a message changes, enabling reliable referencing and updates.
-
-- **Position-based diffing algorithm**:  
-  Ledger compares incoming conversation snapshots to stored messages by position and content to detect updates or unchanged lines efficiently.
-
-## Ledger API Design
-
-### `sync_and_get_conversation(conversation_id: str, new_messages: List[MessageWithoutUUID]) -> List[MessageWithUUID]`
-
-- **Input**  
-  - `conversation_id`: Unique internal identifier for the conversation.  
-  - `new_messages`: Full conversation snapshot as an ordered list of messages, each containing:
-    - `role`: one of `"user" | "assistant" | "system"`,  
-    - `content`: message text,  
-    - `timestamp`: ISO or epoch timestamp (optional but recommended).
-
+- **Payload**  
+  ```json
+  {
+    "platform":   "openwebui" | "discord" | "imessage" | "email" | …,
+    "snapshot": [
+      { "role": "user"|"assistant"|"system",
+        "content": "…raw message text…",
+        "platform_msg_id": "<native ID>" | null
+      },
+      …
+    ]
+  }
+  ```
 - **Behavior**  
-  - Fetches the currently stored messages for the conversation from persistent storage.  
-  - Positionally compares each incoming message with the stored message:  
-    - If role and content match, keeps the stored message and its UUID.  
-    - If changed or newly appended message, assigns a new UUID and replaces or appends it.  
-  - Truncates stored messages if the new snapshot is shorter than stored.  
-  - Saves the updated conversation atomically.
+  1. Load the stored buffer for `conversation_id`.  
+  2. Diff `stored[]` vs. `snapshot[]`:
+     - If message index ≥ stored length → **append**.  
+     - If snapshot shorter → **delete** extra stored messages.  
+     - Else if `platform_msg_id` exists in both and content changed → **edit**.  
+     - Else if no ID fallback → compare by `stored[i].content != snapshot[i].content` → **edit**.  
+  3. Apply all ops (append, edit, delete) in a single DB transaction.  
+     - **append**: generate `msg_id` (UUID), store role/content/platform/platform_msg_id/timestamp.  
+     - **edit**: update `content` of the existing `msg_id`.  
+     - **delete**: mark or remove obsolete rows.  
+  4. Return the refreshed, authoritative buffer:
+     ```json
+     {
+       "messages": [
+         { "msg_id":"…", "role":"user",      "content":"…", "platform":"openwebui",  "platform_msg_id":null },
+         { "msg_id":"…", "role":"assistant", "content":"…", "platform":"openwebui",  "platform_msg_id":null },
+         …
+       ]
+     }
+     ```
 
-- **Output**  
-  Returns the updated, authoritative conversation message list including assigned UUIDs and all original message fields.
+---
 
-## Internal Sync Logic (Pseudocode)
+## 🔍 Internal Diff Pseudocode
 
 ```python
-def sync_and_get_conversation(conversation_id, new_messages):
-    stored_messages = get_stored_messages(conversation_id)  # Messages with UUIDs
-    
-    updated = []
+def sync(conversation_id: str, platform: str, snapshot: List[RawMsg]) -> List[CanonicalMsg]:
+    stored = db.fetch_all(conversation_id)        # List[CanonicalMsg]
+    ops = []                                      # (kind, index_or_msg_id, payload)
 
-    for i, new_msg in enumerate(new_messages):
-        if i < len(stored_messages):
-            stored_msg = stored_messages[i]
-            if stored_msg.role == new_msg.role and stored_msg.content == new_msg.content:
-                updated.append(stored_msg)  # keep existing UUID
-            else:
-                updated.append(create_new_message(new_msg))  # assign new UUID
+    # 1. Generate delete/append/edit ops
+    max_len = max(len(stored), len(snapshot))
+    for i in range(max_len):
+        if   i >= len(snapshot):
+            ops.append(("delete", stored[i].msg_id, None))
+
+        elif i >= len(stored):
+            ops.append(("append", i, snapshot[i]))
+
         else:
-            updated.append(create_new_message(new_msg))  # append new messages with UUID
+            old = stored[i]
+            new = snapshot[i]
+            if old.platform_msg_id and new.platform_msg_id == old.platform_msg_id:
+                if old.content != new.content:
+                    ops.append(("edit", old.msg_id, new.content))
+            elif old.content != new.content:
+                # fallback position‑based edit
+                ops.append(("edit", old.msg_id, new.content))
+            # otherwise: unchanged
 
-    # Truncate messages beyond new length
-    # Replace stored messages atomically
-    save_updated_conversation(conversation_id, updated)
+    # 2. Apply ops transactionally
+    with db.transaction():
+        for op in ops:
+            kind, key, payload = op
+            if kind == "append":
+                raw = payload  # RawMsg(role, content, platform_msg_id)
+                db.insert_message(conversation_id, role=raw.role,
+                                  content=raw.content, platform=platform,
+                                  platform_msg_id=raw.platform_msg_id)
+            elif kind == "edit":
+                db.update_content(message_id=key, new_content=payload)
+            elif kind == "delete":
+                db.delete_message(message_id=key)
 
-    return updated
+    # 3. Return fresh canonical buffer
+    return db.fetch_all(conversation_id)
 ```
 
-*Note:* `create_new_message()` generates a new UUID and constructs the full internal message object.
+---
 
-## Integration with Brain Service
+## 🏗️ Step‑by‑Step Implementation Guide
 
-- Brain forwards the full updated conversation snapshot to Ledger via the `sync_and_get_conversation()` call.  
-- Brain receives the updated message list with UUIDs from Ledger.  
-- Brain then passes this canonical conversation to the Proxy service for prompt construction and LLM queries.  
-- Brain contains no message state management or diffing logic itself.
+Below is an outline of tasks you can hand off to GitHub Copilot or another dev assistant—one high‑level chunk at a time.
 
-## Backend Storage Recommendations
+1. **Define your database schema**  
+   - Table: `messages`  
+     - `msg_id` UUID PRIMARY KEY  
+     - `conversation_id` TEXT  
+     - `platform` TEXT  
+     - `platform_msg_id` TEXT NULLABLE  
+     - `role` TEXT  
+     - `content` TEXT  
+     - `created_at` TIMESTAMP DEFAULT now()  
+     - `updated_at` TIMESTAMP  
+     - `deleted` BOOLEAN DEFAULT FALSE  
 
-### SQLite (or equivalent relational DB) for full conversation storage
+2. **Wire up your FastAPI endpoint**  
+   - `POST /ledger/{conversation_id}/sync`  
+   - Request model: `platform: str`, `snapshot: List[RawMessage]`  
+   - Response model: `List[CanonicalMessage]`  
 
-- Stores the full message buffers keyed by conversation ID with UUID, role, content, timestamp, and metadata.  
-- Provides ACID compliance for transactional updates and ordered querying.  
-- Simple to maintain, backup, and migrate.
+3. **Implement storage layer**  
+   - `fetch_all(conversation_id)` → loads *ordered* list of `CanonicalMessage`  
+   - `insert_message(...)`, `update_content(...)`, `delete_message(...)`  
+   - Wrap in a transactional context.  
 
-### ChromaDB (vector database) for semantic summaries
+4. **Write the diff engine**  
+   - Iterate positions `0…max_len-1`.  
+   - Emit ops: append / edit / delete.  
+   - Honor `platform_msg_id` match when present; fallback to `content` match.  
 
-- Stores generated conversation summaries and embeddings for semantic search and memory retrieval.  
-- Supports efficient vector similarity queries to find relevant historical context.  
-- Operates separately from the full message buffer storage.
+5. **Apply ops in transaction**  
+   - Bulk apply each append / edit / delete.  
+   - Update `updated_at` on edits.  
+   - Soft‑delete or hard‑delete rows as your retention policy requires.  
 
-### Workflow
+6. **Return canonical buffer**  
+   - Fetch fresh messages (excluding `deleted`) ordered by insertion sequence.  
+   - Serialize as JSON with fields: `msg_id, role, content, platform, platform_msg_id, created_at, updated_at`.
 
-- Ledger stores all raw messages in SQLite.  
-- Upon summarization triggers or periodic intervals, Ledger generates conversation summaries and uploads embeddings to ChromaDB.  
-- Brain combines data from Ledger and ChromaDB when assembling LLM prompts.
+7. **Write integration tests**  
+   - 📌 New user turn → buffer length increments, new `msg_id`.  
+   - 📌 Regenerate (assistant content changed, same snapshot length) → buffer length unchanged, last `msg_id` updated.  
+   - 📌 Manual edit (change content in middle index) → that index’s `msg_id` stays the same, content updated.  
+   - 📌 Snapshot shorter (simulating a delete) → buffer length decreases, correct rows marked deleted.  
 
-## Design Decisions & Rationale
+8. **Hook into Brain**  
+   - Replace Brain’s “snapshot diff” logic:  
+     ```python
+     canonical = await ledger_client.sync(conversation_id, platform, incoming_snapshot)
+     ```
+   - Brain simply forwards the OpenWebUI (or Discord/iMessage) snapshot to Ledger and consumes back the canonical buffer for intents, memory lookup, prompt construction, etc.
 
-| Design Choice                      | Reasoning                                                                                   |
-|----------------------------------|---------------------------------------------------------------------------------------------|
-| Offload conversation management from Brain to Ledger  | Keeps Brain clean, focused on orchestration only, easier maintenance and scaling             |
-| Diff-by-position with content equality matching      | OpenAI protocol sends conversation as arrays without UUIDs; position is a natural matching  |
-| Assign UUIDs internally in Ledger                     | Enables stable message references across services and updates                              |
-| Single API call for sync and fetch                    | Simplifies orchestration, guarantees canonical state is returned for downstream consumption |
-| SQLite for raw message storage                         | Lightweight, transactional, great for ordered message buffers                             |
-| ChromaDB for semantic summaries and memories          | Optimized for vector search, crucial for advanced context retrieval                        |
+9. **Add platform‑native ID support for other adapters**  
+   - For Discord webhook payloads: extract `event.message.id` → pass as `platform_msg_id`.  
+   - For iMessage via BlueBubbles: use the iMessage GUID.  
+   - For Email: use the Message‑ID header.  
 
-## Future Considerations
+10. **Document & deploy**  
+    - Update your architecture wiki with this page.  
+    - Containerize Ledger as its own FastAPI service.  
+    - Add to `docker-compose.yml` and wire in the network.  
+    - Monitor metrics: # of ops/sec, avg sync latency, TX rollback rates.
 
-- Add event hooks in Ledger for notifying other services on conversation updates.  
-- Implement partial patches vs full replace optimization once base logic is stable.  
-- Extend Ledger API for conversation deletion, message updates, and paginated querying.  
-- Expand multi-platform adapters to use the same Ledger sync logic as OpenWebUI.
+---
 
-## Summary
+## 🗺️ Architecture Diagram (Mermaid)
 
-Ledger is the foundational microservice for conversation state management in your LLM ecosystem, providing:
+```mermaid
+flowchart LR
+  U[user] -->|OpenWebUI| API[api service]
+  API --> B[brain]
+  B -->|snapshot| L[ledger:/sync]
+  L -->|canonical buffer| B
+  B --> I[intents]
+  I --> M[chromaDB]
+  B --> P[proxy]
+  P --> LLM[Ollama]
+  LLM --> P --> B --> API --> U
+```
 
-- Reliable, consistent, and centralized storage for all conversations.  
-- Stable identity for messages via UUIDs.  
-- Efficient update logic compatible with OpenAI protocol limitations.  
-- Clear separation of concerns allowing Brain to remain stateless orchestrator.  
-- Integration-friendly APIs supporting all platform adapters and downstream services.
+---
+
+### 👍 Next Steps
+
+- **Event hooks**: Extend Ledger to emit Kafka/RabbitMQ events on edits/deletes for auditing.  
+- **Partial sync**: Explore patch‑style diffs rather than full‑snapshot to reduce payload size.  
+- **Summary service**: Trigger semantic summarization jobs on large buffers and store in ChromaDB embeddings.
+
+---
