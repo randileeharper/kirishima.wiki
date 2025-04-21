@@ -95,8 +95,6 @@ def sync(conversation_id: str, platform: str, snapshot: List[RawMsg]) -> List[Ca
 
 ## 🏗️ Step‑by‑Step Implementation Guide
 
-Below is an outline of tasks you can hand off to GitHub Copilot or another dev assistant—one high‑level chunk at a time.
-
 1. **Define your database schema**  
    - Table: `messages`  
      - `msg_id` UUID PRIMARY KEY  
