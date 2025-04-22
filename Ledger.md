@@ -15,22 +15,46 @@
 
 ## 2. Endpoint List
 
-### Buffer (Raw History)
+### User-buffer (1-on-1)
 
-| Method | Path                                    | Description                                    |
-|--------|-----------------------------------------|------------------------------------------------|
-| POST   | `/ledger/{conversation_id}/sync`        | Diff incoming snapshot → append/edit/delete → return canonical buffer |
-| GET    | `/ledger/{conversation_id}`             | Return ordered list of non‑deleted messages    |
-| DELETE | `/ledger/{conversation_id}`             | Wipe or soft‑delete the entire conversation    |
+| Method | Path                                         | Payload model (Body / Query) | Response model               | 
+|--------|----------------------------------------------|------------------------------|------------------------------|
+| POST   | `/ledger/user/{user_id}/sync`                | `List[RawUserMessage]`       | `List[CanonicalUserMessage]` |
+| GET    | `/ledger/user/{user_id}/messages`            | —                            | `List[CanonicalUserMessage]` |
+| DELETE | `/ledger/user/{user_id}/before/{message_id}` | —                            | `DeleteSummary`              |
+| DELETE | `/ledger/user/{user_id}`                     | —                            | `DeleteSummary`              |
 
-### Summaries
+### Conversation‑buffer (Discord)
 
-| Method | Path                                               | Description                                                    |
-|--------|----------------------------------------------------|----------------------------------------------------------------|
-| POST   | `/ledger/{conversation_id}/summaries`              | Generate a new summary embedding (long‑form or short‑form)     |
-| GET    | `/ledger/{conversation_id}/summaries`              | List all summary metadata (timestamps, types)                  |
-| GET    | `/ledger/{conversation_id}/summaries/{summary_id}` | Fetch the raw summary text and/or embedding vectors           |
-| DELETE | `/ledger/{conversation_id}/summaries/{summary_id}` | (Optional) Remove an old summary                              |
+| Method | Path                                                         | Payload model (Body / Query)   | Response model | 
+|--------|--------------------------------------------------------------|--------------------------------|----------------------------------|
+| POST   | `/ledger/conversation/{conversation_id}/sync`                | `List[RawConversationMessage]` | `List[CanonicalConversationMessage]` |
+| GET    | `/ledger/conversation/{conversation_id}/messages`            | —                              | `List[CanonicalConversationMessage]` |
+| DELETE | `/ledger/conversation/{conversation_id}/before/{message_id}` | —                              | `DeleteSummary`                  |
+| DELETE | `/ledger/conversation/{conversation_id}`                     | —                              | `DeleteSummary`                  |
+
+### User‑summaries (token‑based compression)
+
+| Method | Path                                      | Payload model (Body / Query) | Response model          | 
+|--------|-------------------------------------------|------------------------------|-------------------------|
+| GET    | `/summaries/user/{user_id}?limit=&level=` | —                            | `UserSummaryList`       |
+| DELETE | `/summaries/user/{user_id}`               | `DeleteRequest`              | `DeleteSummary`         |
+| POST   | `/summaries/user/{user_id}/create`        | —                            | `{"status": ...} (201)` |
+
+### Conversation‑summaries (time‑based)
+
+| Method | Path                                                       | Payload model (Body / Query) | Response model           | 
+|--------|------------------------------------------------------------|------------------------------|--------------------------|
+| GET    | `/summaries/conversation/{conversation_id}`                | `?period=(daily or weekly)`  |                          |
+| POST   | `/summaries/conversation/{conversation_id}/daily/create`   | —                            | `{ "status": ...} (201)` |
+| POST   | `/summaries/conversation/{conversation_id}/weekly/create`  | —                            | `{ "status": ...} (201)` |
+| POST   | `/summaries/conversation/{conversation_id}/monthly/create` | —                            | `{ "status": ...} (201)` |
+
+
+### Query‑string options
+- `limit` — positive int caps number of summaries/messages returned.
+- `level` — user‑summary compression level (1…N)
+- `period` — `daily`, `weekly`, or `monthly` for conversation summaries.
 
 ---
 
